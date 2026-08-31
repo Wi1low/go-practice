@@ -1,0 +1,25 @@
+POST http://localhost:8080/api/todos
+Content-Type: application/json
+
+{
+ "title":"Buy groceries2"
+}
+
+
+###
+GET http://localhost:8080/api/todos
+
+###
+GET http://localhost:8080/api/todos/1
+
+###
+PUT http://localhost:8080/api/todos/1
+Content-Type: application/json
+
+{
+    "title": "Buy groceries EDIT", 
+    "done": true
+}
+
+###
+DELETE http://localhost:8080/api/todos/1
