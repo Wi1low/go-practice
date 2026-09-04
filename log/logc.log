@@ -1,0 +1,7 @@
+2026-08-28 10:00:00 [INFO] [auth] User login success
+2026-08-28 10:00:01 [ERROR] [db] Connection timeout
+2026-08-28 10:00:02 [DEBUG] [cache] Cache hit ratio 0.85
+2026-08-28 10:00:03 [WARNING] [db] Slow query 2.5s
+2026-08-28 10:00:04 [ERROR] [auth] Invalid token
+2026-08-28 10:00:05 [INF] [api] GET /health 201
+2026-08-28 10:00:05 [INFO] [api] GET /health 200
