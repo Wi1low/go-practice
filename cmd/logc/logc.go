@@ -5,8 +5,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-
-	"github.com/Wi1low/go-practice/logc"
 )
 
 func main() {
@@ -14,16 +12,16 @@ func main() {
 	// walk = func(path string, d fs.DirEntry, err error) error {
 
 	// }
-	// err := filepath.WalkDir(".", walk)
+	err := filepath.WalkDir(".", walk)
 
-	// if err != nil {
-	// 	fmt.Println(err)
-	// 	return
-	// }
-	lp := logc.NewLogParser()
-	defer lp.Close()
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	// lp := logc.NewLogParser()
+	// defer lp.Close()
 
-	lp.Run(".")
+	// lp.Run(".")
 }
 
 func walk(path string, d fs.DirEntry, err error) error {
