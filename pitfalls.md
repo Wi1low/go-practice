@@ -6,6 +6,7 @@
 
 1. [fileproc：任务"跑完"却没有结果](#1-fileproc任务跑完却没有结果)
 2. [httpserver：中间件里记录 HTTP 状态码](#2-httpserver中间件里记录-http-状态码)
+3. [exp：递归下降解析器的连环坑](#3-exp递归下降解析器的连环坑)
 
 ---
 
@@ -238,3 +239,123 @@ type ResponseWriter interface {
 ---
 
 *这套「包装 ResponseWriter 记录状态码」的做法，是 Web 框架里 `ResponseRecorder` / 日志中间件的标准实现，并非本项目特有。*
+
+---
+
+## 3. exp：递归下降解析器的连环坑
+
+> 场景：`exp` 包 —— 一个表达式计算器，流程是 `Tokenize`（词法）→ `Parser`（递归下降语法分析）→ `AST.eval`（求值）。
+> 现象：最基础的 `1 + 2 * 3` 都过不了，先后经历三个阶段：先是 `unsupported BNF` + 空指针 panic，再是越界 panic，最后是"结果算错"（`1 + 2 * 3` 算出 `1`）。
+
+### 结论先行
+
+- 递归下降解析器只有两个动作：`peek()`（只看不动）和 `advance()`（边看边动）。**两者错位、或重复消费 token，是几乎所有 parser bug 的源头**。
+- 优先级由**函数调用层级**表达：`parseExpr` 循环 `+/-`（最低）、`parseTerm` 循环 `* / %`（中）、`parseFactor` 处理数字/括号/一元负号（最高）。层级对了，优先级才正确。
+- 循环里若用中间变量缓存"当前 token"，必须在**每轮重新取值**，否则循环条件不会前进。
+- 测试要用 `require`（失败即停）而非 `assert`（失败继续），否则 nil 指针 panic 会盖住真正的错误。
+
+### 核心概念：peek 与 advance
+
+```go
+func (p *Parser) advance() Token { // 返回当前 token，然后 pos++
+	token := p.tokens[p.pos]
+	p.pos++
+	return token
+}
+func (p *Parser) peek() Token {    // 只看当前 token，pos 不动
+	return p.tokens[p.pos]
+}
+```
+
+规则只有一条：**所有"消费 token"的动作，必须且只能通过 `advance()` 发生**。`peek()` 永远不移动 `pos`。
+
+### 第一层坑：parser 结构错误 → `unsupported BNF` + 空指针 panic
+
+1. **`peek()` 写成 `p.tokens[p.pos+1]`**：和 `advance()` 错位一格，`peek` 看到的总是"下一个还没消费的"。
+2. **`parseFactor` 三个 case 重复 `advance()`**：函数开头已经 `token := p.advance()` 消费了一个，`TokenNumber`/`TokenLParen`/`TokenMinus` 里又各自 `p.advance()`，把下一个 token 也吞了。
+3. **`parseExpr`/`parseTerm` 没实现 `*` 循环**：注释 BNF 是 `expr := term (('+'|'-') term)*`，代码却只处理一个运算符、且 `switch` 兜底 `return nil, nil`，把"没有更多运算符"和"语法错误"混为一谈。
+4. **`/` 分支复制粘贴错误**：`case TokenSlash` 里写的是 `Op: TokenStar`。
+5. **不校验输入消费完**：`Parse` 不检查 `pos` 是否到 `TokenEOF`。
+6. **右括号用字符串比较**：`token.Value != ")"` 应为 `token.Type != TokenRParen`。
+
+这些叠加的效果：`1 + 2 * 3` 直接返回 `unsupported BNF`；而测试用 `assert.NoError`（失败不中止），接着对 `nil` 的 `ast` 调 `ast.eval()` → 空指针 panic。
+
+### 第二层坑：循环变量只取一次 → 越界 panic
+
+修完第一层后，`parseTerm` 写成了：
+
+```go
+ppt := p.peek().Type            // ❌ 只取了一次
+for ppt == TokenStar || ... {
+	op := p.advance()           // pos 前进，但 ppt 没跟着更新
+	...
+}
+```
+
+`ppt` 在循环外只取一次，循环体内 `advance()` 一直前进而 `ppt` 不变 → 死循环一路吃到数组越界。
+
+正确写法：条件里直接 `p.peek()`，每轮重新看当前位置：
+
+```go
+for p.peek().Type == TokenStar || p.peek().Type == TokenSlash || p.peek().Type == TokenPercent {
+	op := p.advance()
+	right, err := p.parseFactor()
+	if err != nil {
+		return nil, err
+	}
+	left = BinaryOpNode{Left: left, Op: op.Type, Right: right}
+}
+```
+
+### 第三层坑：求值 eval 缺分支 + 吞错误 → 结果算错（这次 bug 在 ast.go，不在 parser）
+
+parser 修好后，`1 + 2 * 3` 结果竟是 `1`，`(1 + 2) * 3` 报 `unsupported operation`。问题在 `ast.go` 的 `BinaryOpNode.eval`：
+
+1. **`switch` 里没有 `case TokenStar`**：乘法直接落到 `default` 报 "unsupported operation"。
+2. **`l, _ :=` / `r, _ :=` 丢弃 error**：右子树 `2 * 3` 报错返回 `(0, err)`，外层却把 err 丢掉、`r` 变 0，于是 `1 + 0 = 1` —— 错误被静默吞掉，算出错误结果。
+
+正确写法（`ast.go`）：
+
+```go
+func (bn BinaryOpNode) eval() (float64, error) {
+	l, err := bn.Left.eval()
+	if err != nil {
+		return 0, err
+	}
+	r, err := bn.Right.eval()
+	if err != nil {
+		return 0, err
+	}
+	switch bn.Op {
+	case TokenPlus:
+		return l + r, nil
+	case TokenMinus:
+		return l - r, nil
+	case TokenStar:
+		return l * r, nil
+	case TokenSlash:
+		if r == 0 {
+			return 0, &EvalError{Msg: "division by zero"}
+		}
+		return l / r, nil
+	case TokenPercent:
+		// ... 原 mod 逻辑
+	default:
+		return 0, &EvalError{Msg: "unsupported operation"}
+	}
+}
+```
+
+### 测试的坑
+
+1. **`assert.NoError` 不中止**：Parse 失败时 `ast` 是 nil，后续 `ast.eval()` 空指针 panic。凡是"后面还要用返回值"的检查，都要用 `require.NoError`（或手动 `t.Fatal`）。
+2. **eval 结果被丢弃**：`ast.eval()` 只调用不断言，等于没测。应断言 `1 + 2 * 3 == 7`。
+3. **`TestBad` 逻辑写反**：坏表达式却用 `assert.NoError` 断言"没有错误"，还拿 `error` 和 `float64` 比对。正确做法是 `require.Error`，且不要 eval。
+4. **用例分类错误**：`7 % -3` 其实是**合法**表达式（一元负号在 BNF 里合法），不该放进"应该报错"的用例。
+
+### 核心教训
+
+- parser bug 排查顺序：先确认 `peek`/`advance` 语义一致，再确认没有重复消费，最后确认循环在推进。
+- 优先级是"递归层级"的副产品，不是靠 switch 顺序实现的。
+- **错误一旦被 `_` 吞掉，bug 就会变成"结果算错"这种更难查的形态**——宁可让错误向上传播，也不要静默兜底。
+- 测试要用 `require`，且用例要分清楚"合法表达式（断言结果）"和"非法表达式（断言报错）"两类，别混在一起。
