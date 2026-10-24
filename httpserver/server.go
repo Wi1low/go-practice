@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"strconv"
@@ -120,6 +121,11 @@ func Run() {
 		Addr:    ":8080",
 	}
 
+	go func() {
+		// 在内部端口或 localhost 上暴露
+		log.Println(http.ListenAndServe("localhost:6060", nil))
+	}()
+	
 	go func() {
 
 		sign := make(chan os.Signal, 1)
